@@ -21,10 +21,20 @@
                     <button id="copy-url">Copy</button>
                 </div>
             </div>
+            <div class="displays-roster" id="displays-roster">
+                <span class="displays-roster-empty">No displays connected</span>
+            </div>
         </header>
 
         <div class="controller-content">
             <div class="controls-section">
+                <div class="control-group">
+                    <label>Display QR Code:</label>
+                    <div id="display-qrcode"></div>
+                    <label for="server-host-override" class="server-host-label">Server-IP (für QR-Code/Link):</label>
+                    <input type="text" id="server-host-override" placeholder="z.B. 192.168.1.126">
+                    <small>Wird lokal gespeichert. Nur nötig, wenn sich die IP des Rechners geändert hat (z.B. nach einem Neustart) und der QR-Code nicht mehr stimmt.</small>
+                </div>
                 <div class="control-group">
                     <label for="file-upload">Upload Manuscript:</label>
                     <input type="file" id="file-upload" accept=".txt,.docx,.pdf">
@@ -66,8 +76,8 @@
                 </div>
                 
                 <div class="control-group">
-                    <label for="speed-control">Speed (words/min):</label>
-                    <input type="range" id="speed-control" min="60" max="300" value="150">
+                    <label for="speed-control">Speed (words/min, 0 = stop, negative = rewind):</label>
+                    <input type="range" id="speed-control" min="-300" max="300" value="150">
                     <span id="speed-display">150</span>
                 </div>
                 
@@ -177,6 +187,7 @@
     </div>
     
     <script src="https://cdn.jsdelivr.net/npm/mammoth@1.6.0/mammoth.browser.min.js"></script>
+    <script src="qrcode.min.js"></script>
     <script src="controller.js"></script>
 </body>
 </html>

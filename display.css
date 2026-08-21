@@ -63,8 +63,15 @@ body {
     font-weight: 300;
     text-align: center;
     position: absolute;
+    /* Full width again: sync no longer depends on every display wrapping text
+       identically (see wordProgressToPixelOffset in display.js) - each display measures
+       its own rendered layout, so there's no need to force a shared fixed width anymore. */
     width: 100%;
-    transition: transform 0.1s linear;
+    /* No CSS transition here: the JS animation loop already recomputes the exact
+       position every frame, so a transition would only add extra smoothing lag on top
+       of an already-precise value - and that lag varies with each device's actual
+       frame rate, so two devices rendering at different rates (e.g. 60Hz vs. 120Hz)
+       would visibly lag by different amounts, looking like they're out of sync. */
     top: 80%;
     transform: translateY(0%);
 }

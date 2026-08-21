@@ -13,15 +13,76 @@ class TeleprompterController {
         this.reconnectAttempts = 0;
         this.maxReconnectAttempts = 5;
         this.reconnectDelay = 1000;
-        
+        this.publicHost = null;
+        this.knownDisplays = [];
+        this.hasRestoredServerState = false;
+
         this.initializeElements();
         this.bindEvents();
         this.connectWebSocket();
         this.updateDurationCalculations();
-        this.updateDisplayUrl();
+        this.loadPublicHost().then(() => {
+            // Pre-fill with the saved override, or otherwise today's best guess - editable
+            // in place if it's ever wrong (e.g. the machine's IP changed since the
+            // container was last started).
+            this.serverHostOverrideInput.value = this.getDisplayHostname();
+            this.updateDisplayUrl();
+        });
+
+        // Re-render periodically so "disconnected Xm ago" labels keep advancing
+        // even when no new displayList message has arrived.
+        setInterval(() => this.renderDisplaysRoster(this.knownDisplays), 15000);
+    }
+
+    async loadPublicHost() {
+        try {
+            const response = await fetch('/api/config');
+            const config = await response.json();
+            this.publicHost = config.publicHost;
+        } catch (error) {
+            console.error('Failed to load server config:', error);
+        }
+    }
+
+    getDisplayHostname() {
+        // A manual override always wins: the server's PUBLIC_HOST is baked in at
+        // container start and goes stale if the machine's LAN IP ever changes (e.g.
+        // after a reboot, since --restart just revives the container with its old
+        // env vars rather than re-detecting anything) - the operator can fix that
+        // themselves here, instantly, without needing the container restarted.
+        const override = this.getServerHostOverride();
+        if (override) return override;
+
+        const currentHostname = window.location.hostname;
+        const isLocal = currentHostname === 'localhost' || currentHostname === '127.0.0.1';
+        return (isLocal && this.publicHost) ? this.publicHost : currentHostname;
+    }
+
+    getServerHostOverride() {
+        try {
+            return (localStorage.getItem('teleprompter-server-host-override') || '').trim();
+        } catch (error) {
+            return '';
+        }
+    }
+
+    setServerHostOverride(value) {
+        try {
+            const trimmed = (value || '').trim();
+            if (trimmed) {
+                localStorage.setItem('teleprompter-server-host-override', trimmed);
+            } else {
+                localStorage.removeItem('teleprompter-server-host-override');
+            }
+        } catch (error) {
+            console.error('Failed to save server host override:', error);
+        }
     }
     
     initializeElements() {
+        this.displaysRoster = document.getElementById('displays-roster');
+        this.qrcodeContainer = document.getElementById('display-qrcode');
+        this.serverHostOverrideInput = document.getElementById('server-host-override');
         this.fileUpload = document.getElementById('file-upload');
         this.clearBtn = document.getElementById('clear-text');
         this.speedControl = document.getElementById('speed-control');
@@ -62,6 +123,10 @@ class TeleprompterController {
     }
     
     bindEvents() {
+        this.serverHostOverrideInput.addEventListener('input', (e) => {
+            this.setServerHostOverride(e.target.value);
+            this.updateDisplayUrl();
+        });
         this.fileUpload.addEventListener('change', (e) => this.handleFileUpload(e));
         this.clearBtn.addEventListener('click', () => this.clearText());
         this.speedControl.addEventListener('input', (e) => this.updateSpeed(e.target.value));
@@ -95,6 +160,52 @@ class TeleprompterController {
                 this.start();
             }
         });
+
+        // Speed/pause keyboard shortcuts: j = slower, k = pause/resume, l = faster
+        document.addEventListener('keydown', (e) => this.handleShortcutKeys(e));
+    }
+
+    handleShortcutKeys(e) {
+        if (e.repeat) return; // ignore OS key-autorepeat while a key is held down
+
+        const target = e.target;
+        const textInputTypes = ['text', 'number', 'email', 'search', 'tel', 'url', 'password', 'datetime-local'];
+        const isEditable = target.isContentEditable ||
+            target.tagName === 'TEXTAREA' ||
+            target.tagName === 'SELECT' ||
+            (target.tagName === 'INPUT' && textInputTypes.includes(target.type));
+        if (isEditable) return;
+
+        switch (e.key.toLowerCase()) {
+            case 'j':
+                e.preventDefault();
+                this.adjustSpeed(-1);
+                break;
+            case 'k':
+                e.preventDefault();
+                this.togglePause();
+                break;
+            case 'l':
+                e.preventDefault();
+                this.adjustSpeed(1);
+                break;
+        }
+    }
+
+    adjustSpeed(delta) {
+        const min = parseInt(this.speedControl.min);
+        const max = parseInt(this.speedControl.max);
+        const newSpeed = Math.min(max, Math.max(min, this.speed + delta));
+        this.speedControl.value = newSpeed;
+        this.updateSpeed(newSpeed);
+    }
+
+    togglePause() {
+        if (this.isPlaying) {
+            this.pause();
+        } else {
+            this.start();
+        }
     }
     
     connectWebSocket() {
@@ -190,7 +301,15 @@ class TeleprompterController {
     handleMessage(data) {
         switch (data.type) {
             case 'stateSync':
-                // Server is syncing state - we're already the source of truth
+                // Normally the controller is the source of truth (it's the one sending
+                // setText/setSpeed/etc.), so later syncs are ignored. But right after a
+                // page load/refresh the controller has nothing yet, so the very first
+                // sync is used to restore the manuscript and settings from the server
+                // instead of losing them.
+                if (!this.hasRestoredServerState) {
+                    this.hasRestoredServerState = true;
+                    this.restoreServerState(data.state);
+                }
                 break;
                 
             case 'pong':
@@ -200,17 +319,99 @@ class TeleprompterController {
             case 'connectionCount':
                 this.updateConnectionInfo(data);
                 break;
-                
+
+            case 'displayList':
+                this.renderDisplaysRoster(data.displays);
+                break;
+
             default:
                 console.log('Unknown message type:', data.type);
         }
     }
-    
+
+    restoreServerState(state) {
+        if (!state) return;
+
+        if (state.text) {
+            this.textPreview.innerHTML = state.text;
+        }
+
+        this.speed = state.speed;
+        this.speedControl.value = state.speed;
+        this.speedDisplay.textContent = state.speed;
+
+        this.fontSize = state.fontSize;
+        this.fontSizeControl.value = state.fontSize;
+        this.fontSizeDisplay.textContent = state.fontSize + 'px';
+
+        this.segmentDuration = (state.segmentLength || 600) * 1000;
+        this.segmentMinutesInput.value = state.segmentMinutes;
+        this.segmentSecondsInput.value = state.segmentSeconds;
+
+        this.mirrorModeCheckbox.checked = !!state.mirrorMode;
+        this.hideTimerCheckbox.checked = !!state.hideTimer;
+        this.onAirModeCheckbox.checked = !!state.onAir;
+
+        // Mirror playback state locally (without re-sending start/pause, which would
+        // reset the server's timing reference and cause a visible jump on every display).
+        this.isPlaying = !!state.isPlaying;
+        this.isPaused = !!state.isPaused;
+        this.startTime = state.startTime;
+        this.pausedTime = state.pausedTime || 0;
+        this.startBtn.disabled = this.isPlaying;
+        this.pauseBtn.disabled = !this.isPlaying;
+        if (this.isPlaying) {
+            this.startTimer();
+        }
+
+        this.updateDurationCalculations();
+        this.updateCountdownDisplay();
+    }
+
     updateConnectionInfo(data) {
         // Update connection status display with count info
         const totalConnections = data.controllers + data.displays;
         const displayText = `Connected (${data.displays} display${data.displays !== 1 ? 's' : ''})`;
         this.updateConnectionStatus('connected', displayText);
+    }
+
+    renderDisplaysRoster(displays) {
+        this.knownDisplays = displays || [];
+
+        if (!this.displaysRoster) return;
+
+        if (this.knownDisplays.length === 0) {
+            this.displaysRoster.innerHTML = '<span class="displays-roster-empty">No displays connected</span>';
+            return;
+        }
+
+        const sorted = [...this.knownDisplays].sort((a, b) => a.label.localeCompare(b.label));
+
+        this.displaysRoster.innerHTML = sorted.map(display => {
+            const isConnected = display.status === 'connected';
+            const meta = isConnected ? '' :
+                `<span class="display-chip-meta">lost ${this.formatTimeAgo(display.lastSeen)}</span>`;
+            return `
+                <div class="display-chip ${isConnected ? 'connected' : 'disconnected'}">
+                    <span class="status-indicator ${isConnected ? 'connected' : 'disconnected'}">●</span>
+                    <span class="display-chip-label">${this.escapeHtml(display.label)}</span>
+                    ${meta}
+                </div>
+            `;
+        }).join('');
+    }
+
+    formatTimeAgo(timestampMs) {
+        const seconds = Math.max(0, Math.floor((Date.now() - timestampMs) / 1000));
+        if (seconds < 60) return `${seconds}s ago`;
+        const minutes = Math.floor(seconds / 60);
+        return `${minutes}m ago`;
+    }
+
+    escapeHtml(text) {
+        const div = document.createElement('div');
+        div.textContent = text;
+        return div.innerHTML;
     }
     
     async handleFileUpload(event) {
@@ -472,16 +673,26 @@ class TeleprompterController {
     
     updateDurationCalculations() {
         const wordCount = this.getWordCount();
-        const expectedDurationMs = this.calculateExpectedDuration(wordCount);
         const segmentDurationMs = this.segmentDuration;
-        
+
         this.wordCount.textContent = wordCount.toLocaleString();
+
+        // Speed 0 (stopped) or negative (rewind) has no meaningful "time to read" estimate
+        if (this.speed <= 0) {
+            this.expectedDuration.textContent = '—';
+            this.diffValue.textContent = '—';
+            this.durationDiff.classList.remove('positive', 'negative', 'neutral');
+            this.durationDiff.classList.add('neutral');
+            return;
+        }
+
+        const expectedDurationMs = this.calculateExpectedDuration(wordCount);
         this.expectedDuration.textContent = this.formatDuration(expectedDurationMs);
-        
+
         // Calculate and display difference
         const differenceMs = segmentDurationMs - expectedDurationMs;
         this.diffValue.textContent = this.formatDurationDiff(differenceMs);
-        
+
         // Update styling based on difference
         this.durationDiff.classList.remove('positive', 'negative', 'neutral');
         if (Math.abs(differenceMs) < 30000) {
@@ -492,13 +703,13 @@ class TeleprompterController {
             this.durationDiff.classList.add('negative');
         }
     }
-    
+
     getWordCount() {
         const text = this.textPreview.textContent || this.textPreview.innerText || '';
         const words = text.trim().split(/\s+/).filter(word => word.length > 0);
         return words.length;
     }
-    
+
     calculateExpectedDuration(wordCount) {
         return Math.round((wordCount / this.speed) * 60 * 1000);
     }
@@ -527,18 +738,31 @@ class TeleprompterController {
     
     updateDisplayUrl() {
         const protocol = window.location.protocol;
-        const hostname = window.location.hostname;
+        const hostname = this.getDisplayHostname();
         const port = window.location.port ? `:${window.location.port}` : '';
         const displayUrl = `${protocol}//${hostname}${port}/display.html`;
         this.displayUrl.textContent = displayUrl;
+        this.renderDisplayQrCode(displayUrl);
+    }
+
+    renderDisplayQrCode(displayUrl) {
+        if (!this.qrcodeContainer || typeof QRCode === 'undefined') return;
+        this.qrcodeContainer.innerHTML = '';
+        new QRCode(this.qrcodeContainer, {
+            text: displayUrl,
+            width: 180,
+            height: 180,
+            colorDark: '#000000',
+            colorLight: '#ffffff'
+        });
     }
     
     copyDisplayUrl() {
         const protocol = window.location.protocol;
-        const hostname = window.location.hostname;
+        const hostname = this.getDisplayHostname();
         const port = window.location.port ? `:${window.location.port}` : '';
         const displayUrl = `${protocol}//${hostname}${port}/display.html`;
-        
+
         navigator.clipboard.writeText(displayUrl).then(() => {
             this.copyUrlBtn.textContent = 'Copied!';
             setTimeout(() => {

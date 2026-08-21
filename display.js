@@ -3,11 +3,28 @@ class TeleprompterDisplay {
         this.ws = null;
         this.isPlaying = false;
         this.isPaused = false;
-        this.currentPosition = 0;
-        this.startTime = null;
-        this.pausedTime = 0;
+        // Reading progress as a word count (fractional), not a pixel offset. A pixel value
+        // only means the same thing on two displays if they wrap text identically, which
+        // requires forcing them to the same fixed width. A word count is width-independent -
+        // wordProgressToPixelOffset() below converts it to this device's own pixel offset by
+        // measuring where that word actually falls in its own (possibly differently-wrapped)
+        // layout, so every display can use its full, natural width and still stay in sync,
+        // including through a window resize (recomputed fresh every frame).
+        this.currentWordProgress = 0;
+        this.wordElements = [];
         this.segmentDuration = 10 * 60 * 1000;
         this.speed = 150;
+        // Anchor for drift-free scrolling and the elapsed-time readout: both are always
+        // recomputed fresh from LOCAL wall-clock time elapsed since this anchor, never
+        // accumulated frame-by-frame (accumulating small per-frame deltas let independent
+        // displays slowly drift apart) and never by comparing Date.now() against a
+        // timestamp that came from another machine (the server's clock and a display's
+        // clock aren't guaranteed to agree, which would bake in a permanent offset).
+        // timerBaseElapsedMs/wordProgressAtAnchor are the values *as of* anchorTime; further
+        // elapsed time is added locally from there.
+        this.wordProgressAtAnchor = 0;
+        this.timerBaseElapsedMs = 0;
+        this.anchorTime = null;
         this.fontSize = 48;
         this.animationId = null;
         this.timerInterval = null;
@@ -16,7 +33,13 @@ class TeleprompterDisplay {
         this.reconnectAttempts = 0;
         this.maxReconnectAttempts = 5;
         this.reconnectDelay = 1000;
-        
+
+        // Persistent identity for this physical device, so the controller can recognize
+        // it across reconnects (WiFi drops, backgrounded-tab reloads) instead of treating
+        // every reconnect as a brand new, unrelated display.
+        this.clientId = this.getOrCreateClientId();
+        this.label = this.detectDeviceLabel();
+
         this.initializeElements();
         this.connectWebSocket();
         this.bindKeyboardShortcuts();
@@ -24,7 +47,46 @@ class TeleprompterDisplay {
         // Auto-reconnect on connection loss
         this.setupReconnection();
     }
-    
+
+    getOrCreateClientId() {
+        const storageKey = 'teleprompter-display-id';
+        try {
+            let id = localStorage.getItem(storageKey);
+            if (!id) {
+                id = (crypto.randomUUID && crypto.randomUUID()) ||
+                    `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+                localStorage.setItem(storageKey, id);
+            }
+            return id;
+        } catch (error) {
+            // localStorage unavailable (e.g. private browsing) - fall back to a
+            // session-only id; this device just won't be recognized across reloads.
+            return `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+        }
+    }
+
+    detectDeviceLabel() {
+        const ua = navigator.userAgent || '';
+        let device = 'Unknown Device';
+        if (/iPad/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)) {
+            device = 'iPad';
+        } else if (/iPhone/.test(ua)) {
+            device = 'iPhone';
+        } else if (/Macintosh/.test(ua)) {
+            device = 'Mac';
+        } else if (/Android/.test(ua)) {
+            device = 'Android';
+        } else if (/Windows/.test(ua)) {
+            device = 'Windows PC';
+        } else if (/Linux/.test(ua)) {
+            device = 'Linux PC';
+        }
+        // Distinguish multiple devices of the same type by tagging on part of the
+        // persistent id, so e.g. two iPads don't show up as identical entries.
+        const suffix = this.clientId.slice(-4);
+        return `${device} (${suffix})`;
+    }
+
     initializeElements() {
         this.prompterText = document.getElementById('prompter-text');
         this.countdownTimer = document.getElementById('countdown-timer');
@@ -55,7 +117,9 @@ class TeleprompterDisplay {
                 // Register as display
                 this.ws.send(JSON.stringify({
                     type: 'register',
-                    role: 'display'
+                    role: 'display',
+                    clientId: this.clientId,
+                    label: this.label
                 }));
             };
             
@@ -122,6 +186,7 @@ class TeleprompterDisplay {
                 break;
                 
             case 'setSpeed':
+                this.rebaseScrollAnchor();
                 this.speed = data.value;
                 break;
                 
@@ -156,7 +221,8 @@ class TeleprompterDisplay {
                 break;
                 
             case 'start':
-                this.start(data.startTime, data.pausedTime);
+                // data.pausedTime is the elapsed-so-far duration at the resume point
+                this.start(data.pausedTime || 0);
                 break;
                 
             case 'pause':
@@ -166,7 +232,11 @@ class TeleprompterDisplay {
             case 'reset':
                 this.reset();
                 break;
-                
+
+            case 'positionSync':
+                this.applyPositionSync(data);
+                break;
+
             case 'pong':
                 // Heartbeat response
                 break;
@@ -198,10 +268,24 @@ class TeleprompterDisplay {
             this.clearScheduledStart();
         }
         
+        // This connection (fresh load or reconnect) has no history of the speed changes
+        // that already happened this session, so it can't have an accurate tracked
+        // progress on its own. Use the server's authoritative wordProgress (which does
+        // track the full speed history - see getCurrentWordProgress on the server)
+        // instead of starting at 0 or estimating from elapsedTime x current-speed (that
+        // estimate is only right if speed was constant for the whole session; if it ever
+        // changed, every reconnect would land on a slightly wrong spot - and with the fast
+        // heartbeat, a flaky WiFi display reconnects a lot, which looked like continuous
+        // drift that only a full Reset fixed). A display that reconnects mid-session (e.g.
+        // iOS Safari reloading a backgrounded tab, or a WiFi drop) needs this to land on
+        // the exact same spot as displays that stayed connected the whole time.
+        this.currentWordProgress = Math.max(0, state.wordProgress || 0);
+        const elapsedActiveMs = state.elapsedActiveMs || 0;
+
         if (state.isPlaying) {
-            this.start(state.startTime, state.pausedTime);
+            this.start(elapsedActiveMs);
         } else if (state.isPaused) {
-            this.pause(state.pausedTime);
+            this.pause(elapsedActiveMs);
         } else {
             this.reset();
         }
@@ -217,6 +301,27 @@ class TeleprompterDisplay {
         } else {
             this.prompterText.innerHTML = text;
         }
+        this.wrapWordsForMeasurement();
+    }
+
+    // Wraps every word in its own <span>, so wordProgressToPixelOffset() can measure
+    // exactly where a given word renders on THIS device. That's what makes sync
+    // width-independent: two displays at the same word-progress value each look up that
+    // word's real position in their own layout, rather than relying on a shared pixel
+    // offset that only lines up if both happen to wrap the text identically.
+    wrapWordsForMeasurement() {
+        const paragraphs = this.prompterText.querySelectorAll('p');
+        paragraphs.forEach(p => {
+            const words = (p.textContent || '').trim().split(/\s+/).filter(w => w.length > 0);
+            p.innerHTML = words.map(w => `<span class="word">${this.escapeHtml(w)}</span>`).join(' ');
+        });
+        this.wordElements = Array.from(this.prompterText.querySelectorAll('.word'));
+    }
+
+    escapeHtml(text) {
+        const div = document.createElement('div');
+        div.textContent = text;
+        return div.innerHTML;
     }
     
     setMirrorMode(enabled) {
@@ -291,63 +396,138 @@ class TeleprompterDisplay {
     }
     
     autoStart() {
-        // Simulate receiving a start message from the server
-        this.start(Date.now(), 0);
+        // Simulate receiving a start message from the server - nothing has elapsed yet
+        this.start(0);
     }
-    
-    start(startTime, pausedTime) {
+
+    // elapsedMs: how much active-playback time has already passed, as a plain duration
+    // (never a cross-machine timestamp - see the anchor fields' comment in the constructor).
+    start(elapsedMs = 0) {
         this.isPlaying = true;
         this.isPaused = false;
-        this.startTime = startTime || Date.now();
-        this.pausedTime = pausedTime || 0;
-        
+
+        // Anchor scrolling and the timer to the current LOCAL wall-clock time, not to
+        // whatever the last animation frame happened to be.
+        this.anchorTime = Date.now();
+        this.wordProgressAtAnchor = this.currentWordProgress;
+        this.timerBaseElapsedMs = elapsedMs;
+
         this.startScrolling();
         this.startTimer();
     }
-    
-    pause(pausedTime) {
+
+    // elapsedMs: the server's authoritative elapsed-time duration as of this pause, if
+    // known (from a 'pause' or stateSync message) - preferred over our own local estimate
+    // since it doesn't depend on exactly when this display received the message.
+    pause(elapsedMs) {
+        this.rebaseScrollAnchor();
         this.isPlaying = false;
         this.isPaused = true;
-        this.pausedTime = pausedTime || 0;
-        
+        if (typeof elapsedMs === 'number') {
+            this.timerBaseElapsedMs = elapsedMs;
+        }
+
         this.stopScrolling();
         this.stopTimer();
+
+        // stopScrolling() cancels the animation loop that normally applies currentWordProgress
+        // to the DOM, so if the position was just set (e.g. syncState() restoring a paused
+        // display after a reconnect) it still needs to be rendered here explicitly.
+        this.renderCurrentPosition();
     }
-    
+
     reset() {
         this.isPlaying = false;
         this.isPaused = false;
-        this.currentPosition = 0;
-        this.startTime = null;
-        this.pausedTime = 0;
-        
+        this.currentWordProgress = 0;
+        this.wordProgressAtAnchor = 0;
+        this.timerBaseElapsedMs = 0;
+        this.anchorTime = null;
+
         this.stopScrolling();
         this.stopTimer();
-        
+
         // Reset text position to starting position (below screen)
         this.prompterText.style.transform = 'translateY(0%)';
         this.updateDisplay();
     }
-    
+
+    // Freezes the current reading progress and elapsed time, and moves the anchor to now,
+    // so speed changes and pauses don't need to replay accumulated time from an old
+    // reference point.
+    rebaseScrollAnchor() {
+        if (!this.isPlaying || this.anchorTime === null) return;
+        const elapsedSinceAnchor = Date.now() - this.anchorTime;
+        this.currentWordProgress = Math.max(0, this.computeWordProgress());
+        this.wordProgressAtAnchor = this.currentWordProgress;
+        this.timerBaseElapsedMs += elapsedSinceAnchor;
+        this.anchorTime = Date.now();
+    }
+
+    // Periodic correction from the server (see positionSync on the server): re-anchors to
+    // the server's authoritative reading progress/elapsed time. The anchor-based math is
+    // drift-free in theory, but only if this device's clock ticks at exactly the same
+    // real-world rate as the server's, which isn't guaranteed - this snaps away whatever
+    // small gap has accumulated before it becomes visible, without needing a reconnect.
+    applyPositionSync(data) {
+        if (!this.isPlaying) return; // paused/stopped text isn't moving - nothing to correct
+        this.currentWordProgress = Math.max(0, data.wordProgress || 0);
+        this.wordProgressAtAnchor = this.currentWordProgress;
+        this.timerBaseElapsedMs = data.elapsedActiveMs || 0;
+        this.anchorTime = Date.now();
+    }
+
+    computeWordProgress() {
+        // Deliberately NOT clamped to >= 0 here: startScrolling() needs the raw
+        // (possibly negative) value to detect "rewound past the start" and rebase.
+        const elapsedSeconds = (Date.now() - this.anchorTime) / 1000;
+        const wordsPerSecond = this.speed / 60; // 0 = stopped, negative = rewind
+        return this.wordProgressAtAnchor + wordsPerSecond * elapsedSeconds;
+    }
+
+    // Converts a word-progress value into a pixel offset for THIS device, by measuring
+    // where that fraction of the way through the text actually falls in this device's own
+    // rendered layout (this.prompterText.offsetHeight reflects its real line-wrapping,
+    // whatever the current viewport width is) - this is what keeps two displays with
+    // different widths (or a resized window) showing the same line, instead of requiring
+    // them to render identically.
+    wordProgressToPixelOffset(wordProgress) {
+        const totalWords = this.wordElements.length;
+        if (totalWords === 0) return 0;
+        const fraction = Math.max(0, Math.min(wordProgress, totalWords)) / totalWords;
+        return fraction * this.prompterText.offsetHeight;
+    }
+
+    renderCurrentPosition() {
+        const pixelOffset = this.wordProgressToPixelOffset(this.currentWordProgress);
+        this.prompterText.style.transform = `translateY(-${pixelOffset}px)`;
+    }
+
     startScrolling() {
+        // Progress is recomputed from scratch every frame using the anchor and the
+        // current wall-clock time (Date.now()), rather than accumulated frame-by-frame.
+        // Accumulating small per-frame deltas let independently-running displays
+        // (e.g. an iPad and a MacBook) slowly drift apart; deriving progress fresh from
+        // absolute time each frame makes that drift impossible.
         const scroll = () => {
             if (!this.isPlaying) return;
-            
-            // Calculate scroll speed based on words per minute
-            const wordsPerSecond = this.speed / 60;
-            const pixelsPerSecond = wordsPerSecond * 12; // Approximate pixels per word
-            const pixelsPerFrame = pixelsPerSecond / 60; // 60 FPS
-            
-            this.currentPosition += pixelsPerFrame;
-            
-            // Start from below screen (100%) and scroll up to show content naturally
-            // The text will scroll from bottom to top, showing all content from the beginning
-            const translateY = -(this.currentPosition / window.innerHeight) * 100;
-            this.prompterText.style.transform = `translateY(${translateY}%)`;
-            
+
+            const rawProgress = this.computeWordProgress();
+            if (rawProgress <= 0) {
+                // Hit the start of the text while rewinding - rebase here so a later
+                // speed change doesn't have to "pay off" the overshoot before resuming.
+                this.currentWordProgress = 0;
+                this.wordProgressAtAnchor = 0;
+                this.anchorTime = Date.now();
+            } else {
+                this.currentWordProgress = rawProgress;
+            }
+
+            this.renderCurrentPosition();
+
             this.animationId = requestAnimationFrame(scroll);
         };
-        
+
         this.animationId = requestAnimationFrame(scroll);
     }
     
@@ -372,9 +552,11 @@ class TeleprompterDisplay {
     }
     
     updateDisplay() {
-        const elapsed = this.startTime ? Date.now() - this.startTime : this.pausedTime;
+        const elapsed = this.isPlaying
+            ? this.timerBaseElapsedMs + (Date.now() - this.anchorTime)
+            : this.timerBaseElapsedMs;
         const remaining = Math.max(0, this.segmentDuration - elapsed);
-        
+
         this.updateCountdownDisplay(remaining);
         this.updateElapsedDisplay(elapsed);
     }
