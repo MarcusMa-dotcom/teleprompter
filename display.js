@@ -57,7 +57,7 @@ class TeleprompterDisplay {
         this.label = this.detectDeviceLabel();
 
         this.initializeElements();
-        this.verifyBuild();
+        this.applyServerConfig();
         this.connectWebSocket();
         this.bindKeyboardShortcuts();
         
@@ -172,17 +172,27 @@ class TeleprompterDisplay {
         }
     }
     
-    // Self-heal against a stale cached copy of this page's own code. The server serves
+    // Picks up the operator's settings from the server, and self-heals against a stale
+    // cached copy of this page's own code. The server serves
     // display.* with no-store, but a copy cached before that header existed (or by a
     // proxy on the way) can outlive it - and a display running last week's scrolling
     // code next to one running today's is exactly the kind of divergence that looks
     // like a physics problem and isn't. Reloads at most once per build id, so a copy
     // that genuinely cannot be refreshed reports itself instead of reloading forever.
-    async verifyBuild() {
+    async applyServerConfig() {
         if (BUILD_ID === '__BUILD' + '_ID__') return; // opened directly from disk
         try {
             const response = await fetch('/api/config', { cache: 'no-store' });
             const config = await response.json();
+
+            // An operator-chosen line width from the server's configuration overrides the
+            // default baked into display.css. Applied before anything is measured, so the
+            // very first layout is already the right one.
+            if (config.referenceWidth) {
+                this.prompterText.style.setProperty('--reference-width', config.referenceWidth);
+                this.applyTextLayout();
+            }
+
             if (!config.buildId || config.buildId === BUILD_ID) return;
 
             if (sessionStorage.getItem('tp-build-reload') === config.buildId) {

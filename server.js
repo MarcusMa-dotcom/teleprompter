@@ -7,6 +7,20 @@ const crypto = require('crypto');
 const PORT = process.env.PORT || 8080;
 // Code, never content: these are re-fetched on every load instead of being cached.
 const NO_CACHE_EXTENSIONS = new Set(['.html', '.js', '.css']);
+
+// Optional shared secret for the HTTP control API (see /api/control below). Left unset,
+// the API is reachable by anyone who can reach the server - which is the same trust level
+// the controller page itself already has, so on a closed production network that is a
+// deliberate choice rather than an oversight. Set it if the server sits on a network
+// where that is not true.
+const CONTROL_TOKEN = process.env.CONTROL_TOKEN || null;
+
+// Width, in CSS pixels, of the shared box every display lays the manuscript out in
+// before scaling it to its own screen. It decides where the lines break, identically on
+// every display, so it is a look-and-feel setting rather than a per-device one - which is
+// exactly why it belongs in the server's configuration and not in each display's browser.
+// Unset, display.css's own default (the iPad's 820px portrait width) applies.
+const REFERENCE_WIDTH = process.env.REFERENCE_WIDTH || null;
 // LAN-reachable hostname/IP for this machine, used by the controller to build a
 // display.html link/QR code that works from other devices (window.location.hostname
 // is "localhost" when the controller itself is opened locally, which other devices can't reach).
@@ -45,7 +59,21 @@ function getBuildId() {
 const server = http.createServer((req, res) => {
     if (req.url === '/api/config') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ publicHost: PUBLIC_HOST, buildId: getBuildId() }));
+        res.end(JSON.stringify({
+            publicHost: PUBLIC_HOST,
+            buildId: getBuildId(),
+            referenceWidth: REFERENCE_WIDTH
+        }));
+        return;
+    }
+
+    // Plain HTTP control API, so hardware that can only fire off a URL - a Stream Deck
+    // key, a network button panel, a shell script - can drive the teleprompter without a
+    // browser, without a plugin, and without the controller window having focus. It goes
+    // through exactly the same applyCommand() the controller's WebSocket uses, so the two
+    // can never behave differently.
+    if (req.url.startsWith('/api/control')) {
+        handleControlRequest(req, res);
         return;
     }
 
@@ -220,135 +248,15 @@ wss.on('connection', (ws, req) => {
                     handleRegistration(ws, data);
                     break;
                     
-                case 'setText':
-                    currentState.text = data.content;
-                    broadcastToDisplays({ type: 'setText', content: data.content });
-                    break;
-                    
-                case 'setSpeed':
-                    rebaseWordProgress(); // freeze position using the speed that's ending, before it changes
-                    currentState.speed = data.value;
-                    broadcastToDisplays({ type: 'setSpeed', value: data.value });
-                    break;
-                    
-                case 'setFontSize':
-                    currentState.fontSize = data.value;
-                    broadcastToDisplays({ type: 'setFontSize', value: data.value });
-                    break;
-                    
-                case 'setSegmentLength':
-                    currentState.segmentLength = data.totalSeconds || data.value || 10 * 60; // fallback to 10 minutes
-                    currentState.segmentMinutes = data.minutes || Math.floor(currentState.segmentLength / 60);
-                    currentState.segmentSeconds = data.seconds || (currentState.segmentLength % 60);
-                    broadcastToDisplays({ 
-                        type: 'setSegmentLength', 
-                        totalSeconds: currentState.segmentLength,
-                        minutes: currentState.segmentMinutes,
-                        seconds: currentState.segmentSeconds
-                    });
-                    break;
-                    
-                // Layout-only nudge: tells every display to re-measure its own rendered
-                // layout (mode 'soft'), or to fully reload the page (mode 'hard'). Carries
-                // no state of its own, so it never has to touch the session on the server.
-                // A display reporting where it *thinks* it is. Compared against this
-                // server's authoritative position, the difference is the drift that used
-                // to be invisible until someone noticed the screens no longer matched.
-                // Rate-limited on the way out so a roomful of displays reporting every
-                // couple of seconds can't flood the controllers.
-                case 'progressReport': {
-                    const entry = ws.displayClientId && displayRegistry.get(ws.displayClientId);
-                    if (!entry) break;
-                    entry.driftWords = currentState.isPlaying
-                        ? Number((data.wordProgress - getCurrentWordProgress()).toFixed(1))
-                        : null;
-                    entry.driftAt = Date.now();
-                    const now = Date.now();
-                    if (now - lastDriftBroadcast >= DRIFT_BROADCAST_INTERVAL_MS) {
-                        lastDriftBroadcast = now;
-                        broadcastDisplayList();
-                    }
-                    break;
-                }
-
-                case 'refreshDisplays':
-                    broadcastToDisplays({
-                        type: 'refreshDisplays',
-                        mode: data.mode === 'hard' ? 'hard' : 'soft'
-                    });
-                    break;
-
-                case 'setMirrorMode':
-                    currentState.mirrorMode = data.enabled;
-                    broadcastToDisplays({ type: 'setMirrorMode', enabled: data.enabled });
-                    break;
-                    
-                case 'setHideTimer':
-                    currentState.hideTimer = data.enabled;
-                    broadcastToDisplays({ type: 'setHideTimer', enabled: data.enabled });
-                    break;
-                    
-                case 'setOnAir':
-                    currentState.onAir = data.enabled;
-                    broadcastToDisplays({ type: 'setOnAir', enabled: data.enabled });
-                    break;
-                    
-                case 'setScheduledStart':
-                    currentState.scheduledStartTime = data.scheduledTime;
-                    broadcastToDisplays({ type: 'setScheduledStart', scheduledTime: data.scheduledTime });
-                    break;
-                    
-                case 'clearScheduledStart':
-                    currentState.scheduledStartTime = null;
-                    broadcastToDisplays({ type: 'clearScheduledStart' });
-                    break;
-                    
-                case 'start':
-                    currentState.isPlaying = true;
-                    currentState.isPaused = false;
-                    currentState.onAir = true; // Automatically turn on air indicator
-                    currentState.scheduledStartTime = null; // Clear scheduled start
-                    currentState.startTime = Date.now() - (currentState.pausedTime || 0);
-                    wordProgressAnchorTime = Date.now(); // resume tracking scroll position from wherever it was left
-                    broadcastToDisplays({
-                        type: 'start', 
-                        startTime: currentState.startTime,
-                        pausedTime: currentState.pausedTime
-                    });
-                    // Send on air update to displays
-                    broadcastToDisplays({ type: 'setOnAir', enabled: true });
-                    // Clear scheduled start on displays
-                    broadcastToDisplays({ type: 'clearScheduledStart' });
-                    break;
-                    
-                case 'pause':
-                    rebaseWordProgress(); // freeze position while isPlaying is still true
-                    currentState.isPlaying = false;
-                    currentState.isPaused = true;
-                    currentState.pausedTime = Date.now() - currentState.startTime;
-                    broadcastToDisplays({
-                        type: 'pause',
-                        pausedTime: currentState.pausedTime
-                    });
-                    break;
-                    
-                case 'reset':
-                    currentState.isPlaying = false;
-                    currentState.isPaused = false;
-                    currentState.currentPosition = 0;
-                    currentState.startTime = null;
-                    currentState.pausedTime = 0;
-                    wordProgressAnchor = 0;
-                    wordProgressAnchorTime = null;
-                    broadcastToDisplays({ type: 'reset' });
-                    break;
-                    
                 case 'ping':
                     ws.send(JSON.stringify({ type: 'pong' }));
                     break;
-                    
+
                 default:
-                    console.log('Unknown message type:', data.type);
+                    // Everything else is a control command shared with the HTTP API.
+                    if (!applyCommand(data, ws)) {
+                        console.log('Unknown message type:', data.type);
+                    }
             }
         } catch (error) {
             console.error('Error parsing message:', error);
@@ -418,6 +326,275 @@ const positionSyncInterval = setInterval(() => {
 wss.on('close', () => {
     clearInterval(positionSyncInterval);
 });
+
+
+// Translates one control URL into a command and applies it.
+//
+//   /api/control/start            begin (or resume) scrolling
+//   /api/control/pause            hold position
+//   /api/control/toggle           pause if running, start if not - one key for both
+//   /api/control/reset            back to the top, timer cleared
+//   /api/control/speed?value=150  set words per minute outright
+//   /api/control/speed?delta=-25  nudge words per minute up or down
+//   /api/control/fontsize?value=56   /   ?delta=4
+//   /api/control/onair?value=on|off
+//   /api/control/reload           force every display to reload its page
+//   /api/control/status           read the current state without changing anything
+//
+// Answers with JSON describing the resulting state, so a script can check what happened;
+// a Stream Deck simply ignores the body.
+function handleControlRequest(req, res) {
+    const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+    const command = url.pathname.replace(/^\/api\/control\/?/, '').toLowerCase();
+    const params = url.searchParams;
+
+    const reply = (status, body) => {
+        res.writeHead(status, {
+            'Content-Type': 'application/json',
+            'Cache-Control': 'no-store'
+        });
+        res.end(JSON.stringify(body));
+    };
+
+    if (CONTROL_TOKEN && params.get('token') !== CONTROL_TOKEN) {
+        reply(403, { ok: false, error: 'Invalid or missing token' });
+        return;
+    }
+
+    // Reads ?value= as an absolute setting, or ?delta= as a change relative to the
+    // current one, and keeps the result inside the range the controller's slider allows.
+    const resolveNumber = (current, min, max) => {
+        const raw = params.has('value') ? Number(params.get('value'))
+                  : params.has('delta') ? current + Number(params.get('delta'))
+                  : NaN;
+        if (!Number.isFinite(raw)) return null;
+        return Math.round(Math.min(max, Math.max(min, raw)));
+    };
+
+    let handled = true;
+
+    switch (command) {
+        case 'start':
+            applyCommand({ type: 'start' });
+            break;
+
+        case 'pause':
+            applyCommand({ type: 'pause' });
+            break;
+
+        case 'toggle':
+            applyCommand({ type: currentState.isPlaying ? 'pause' : 'start' });
+            break;
+
+        case 'reset':
+            applyCommand({ type: 'reset' });
+            break;
+
+        case 'speed': {
+            const value = resolveNumber(currentState.speed, SPEED_MIN, SPEED_MAX);
+            if (value === null) {
+                reply(400, { ok: false, error: 'speed needs ?value= or ?delta=' });
+                return;
+            }
+            applyCommand({ type: 'setSpeed', value });
+            break;
+        }
+
+        case 'fontsize': {
+            const value = resolveNumber(currentState.fontSize, FONT_SIZE_MIN, FONT_SIZE_MAX);
+            if (value === null) {
+                reply(400, { ok: false, error: 'fontsize needs ?value= or ?delta=' });
+                return;
+            }
+            applyCommand({ type: 'setFontSize', value });
+            break;
+        }
+
+        case 'onair': {
+            const raw = (params.get('value') || 'on').toLowerCase();
+            const enabled = !['off', '0', 'false', 'no'].includes(raw);
+            applyCommand({ type: 'setOnAir', enabled });
+            break;
+        }
+
+        case 'reload':
+            applyCommand({ type: 'refreshDisplays', mode: 'hard' });
+            break;
+
+        case 'status':
+            handled = false; // nothing to change, just report below
+            break;
+
+        default:
+            reply(404, { ok: false, error: `Unknown command "${command}"` });
+            return;
+    }
+
+    // The controller updates its own buttons when it issues a command itself, so a
+    // command that came from somewhere else has to be pushed to it - otherwise its
+    // Start button still looks available while the displays are already running.
+    if (handled) {
+        broadcastToControllers({
+            type: 'stateSync',
+            state: { ...currentState, elapsedActiveMs: getElapsedActiveMs(), wordProgress: getCurrentWordProgress() }
+        });
+    }
+
+    reply(200, {
+        ok: true,
+        command,
+        isPlaying: currentState.isPlaying,
+        isPaused: currentState.isPaused,
+        speed: currentState.speed,
+        fontSize: currentState.fontSize,
+        onAir: currentState.onAir,
+        displays: clients.displays.size
+    });
+}
+
+// Speed limits mirror the controller's slider, so a command arriving over HTTP cannot
+// put the session into a state the controller's own UI could never produce.
+const SPEED_MIN = -600;
+const SPEED_MAX = 600;
+const FONT_SIZE_MIN = 16;
+const FONT_SIZE_MAX = 200;
+
+// Every control command the teleprompter understands, in one place. The controller's
+// WebSocket connection and the plain HTTP endpoints a Stream Deck calls both come
+// through here, so the two can never drift into behaving differently. `ws` is only
+// present for commands that genuinely arrive over a socket (a display reporting its
+// position); HTTP callers leave it undefined.
+// Returns false if the command is unknown, so the caller can report that properly.
+function applyCommand(data, ws) {
+    switch (data.type) {
+        case 'setText':
+            currentState.text = data.content;
+            broadcastToDisplays({ type: 'setText', content: data.content });
+            break;
+            
+        case 'setSpeed':
+            rebaseWordProgress(); // freeze position using the speed that's ending, before it changes
+            currentState.speed = data.value;
+            broadcastToDisplays({ type: 'setSpeed', value: data.value });
+            break;
+            
+        case 'setFontSize':
+            currentState.fontSize = data.value;
+            broadcastToDisplays({ type: 'setFontSize', value: data.value });
+            break;
+            
+        case 'setSegmentLength':
+            currentState.segmentLength = data.totalSeconds || data.value || 10 * 60; // fallback to 10 minutes
+            currentState.segmentMinutes = data.minutes || Math.floor(currentState.segmentLength / 60);
+            currentState.segmentSeconds = data.seconds || (currentState.segmentLength % 60);
+            broadcastToDisplays({ 
+                type: 'setSegmentLength', 
+                totalSeconds: currentState.segmentLength,
+                minutes: currentState.segmentMinutes,
+                seconds: currentState.segmentSeconds
+            });
+            break;
+            
+        // Layout-only nudge: tells every display to re-measure its own rendered
+        // layout (mode 'soft'), or to fully reload the page (mode 'hard'). Carries
+        // no state of its own, so it never has to touch the session on the server.
+        // A display reporting where it *thinks* it is. Compared against this
+        // server's authoritative position, the difference is the drift that used
+        // to be invisible until someone noticed the screens no longer matched.
+        // Rate-limited on the way out so a roomful of displays reporting every
+        // couple of seconds can't flood the controllers.
+        case 'progressReport': {
+            const entry = ws.displayClientId && displayRegistry.get(ws.displayClientId);
+            if (!entry) break;
+            entry.driftWords = currentState.isPlaying
+                ? Number((data.wordProgress - getCurrentWordProgress()).toFixed(1))
+                : null;
+            entry.driftAt = Date.now();
+            const now = Date.now();
+            if (now - lastDriftBroadcast >= DRIFT_BROADCAST_INTERVAL_MS) {
+                lastDriftBroadcast = now;
+                broadcastDisplayList();
+            }
+            break;
+        }
+
+        case 'refreshDisplays':
+            broadcastToDisplays({
+                type: 'refreshDisplays',
+                mode: data.mode === 'hard' ? 'hard' : 'soft'
+            });
+            break;
+
+        case 'setMirrorMode':
+            currentState.mirrorMode = data.enabled;
+            broadcastToDisplays({ type: 'setMirrorMode', enabled: data.enabled });
+            break;
+            
+        case 'setHideTimer':
+            currentState.hideTimer = data.enabled;
+            broadcastToDisplays({ type: 'setHideTimer', enabled: data.enabled });
+            break;
+            
+        case 'setOnAir':
+            currentState.onAir = data.enabled;
+            broadcastToDisplays({ type: 'setOnAir', enabled: data.enabled });
+            break;
+            
+        case 'setScheduledStart':
+            currentState.scheduledStartTime = data.scheduledTime;
+            broadcastToDisplays({ type: 'setScheduledStart', scheduledTime: data.scheduledTime });
+            break;
+            
+        case 'clearScheduledStart':
+            currentState.scheduledStartTime = null;
+            broadcastToDisplays({ type: 'clearScheduledStart' });
+            break;
+            
+        case 'start':
+            currentState.isPlaying = true;
+            currentState.isPaused = false;
+            currentState.onAir = true; // Automatically turn on air indicator
+            currentState.scheduledStartTime = null; // Clear scheduled start
+            currentState.startTime = Date.now() - (currentState.pausedTime || 0);
+            wordProgressAnchorTime = Date.now(); // resume tracking scroll position from wherever it was left
+            broadcastToDisplays({
+                type: 'start', 
+                startTime: currentState.startTime,
+                pausedTime: currentState.pausedTime
+            });
+            // Send on air update to displays
+            broadcastToDisplays({ type: 'setOnAir', enabled: true });
+            // Clear scheduled start on displays
+            broadcastToDisplays({ type: 'clearScheduledStart' });
+            break;
+            
+        case 'pause':
+            rebaseWordProgress(); // freeze position while isPlaying is still true
+            currentState.isPlaying = false;
+            currentState.isPaused = true;
+            currentState.pausedTime = Date.now() - currentState.startTime;
+            broadcastToDisplays({
+                type: 'pause',
+                pausedTime: currentState.pausedTime
+            });
+            break;
+            
+        case 'reset':
+            currentState.isPlaying = false;
+            currentState.isPaused = false;
+            currentState.currentPosition = 0;
+            currentState.startTime = null;
+            currentState.pausedTime = 0;
+            wordProgressAnchor = 0;
+            wordProgressAnchorTime = null;
+            broadcastToDisplays({ type: 'reset' });
+            break;
+            
+            default:
+        return false;
+        }
+    return true;
+}
 
 function handleRegistration(ws, data) {
     if (data.role === 'controller') {

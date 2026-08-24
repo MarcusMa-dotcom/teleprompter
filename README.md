@@ -25,6 +25,14 @@ A professional open-source web-based teleprompter application with controller-di
 
 Open Teleprompter provides a complete solution for professional teleprompter needs, featuring real-time synchronization between controller and display interfaces, manuscript formatting, scheduled broadcasts, and Docker deployment support.
 
+## Anleitungen (Deutsch)
+
+Fertige Schritt-für-Schritt-Anleitungen zum Weitergeben liegen im Ordner:
+
+- **[INSTALLATION.md](INSTALLATION.md)** — vom leeren Rechner bis zum laufenden Prompter mit iPad
+- **[STREAMDECK.md](STREAMDECK.md)** — Bedienung per Elgato Stream Deck
+- **[.env.example](.env.example)** — alle Einstellungen, jede einzeln erklärt
+
 ## Screenshots
 
 ### Controller Interface
