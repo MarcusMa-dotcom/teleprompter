@@ -89,6 +89,7 @@ class TeleprompterController {
         this.speedDisplay = document.getElementById('speed-display');
         this.segmentMinutesInput = document.getElementById('segment-minutes');
         this.segmentSecondsInput = document.getElementById('segment-seconds');
+        this.reloadDisplaysBtn = document.getElementById('reload-displays');
         this.fontSizeControl = document.getElementById('font-size');
         this.fontSizeDisplay = document.getElementById('font-size-display');
         this.mirrorModeCheckbox = document.getElementById('mirror-mode');
@@ -133,6 +134,7 @@ class TeleprompterController {
         this.segmentMinutesInput.addEventListener('input', () => this.updateSegmentLength());
         this.segmentSecondsInput.addEventListener('input', () => this.updateSegmentLength());
         this.fontSizeControl.addEventListener('input', (e) => this.updateFontSize(e.target.value));
+        this.reloadDisplaysBtn.addEventListener('click', () => this.reloadDisplays());
         this.mirrorModeCheckbox.addEventListener('change', (e) => this.updateMirrorMode(e.target.checked));
         this.hideTimerCheckbox.addEventListener('change', (e) => this.updateHideTimer(e.target.checked));
         this.onAirModeCheckbox.addEventListener('change', (e) => this.updateOnAir(e.target.checked));
@@ -391,10 +393,33 @@ class TeleprompterController {
             const isConnected = display.status === 'connected';
             const meta = isConnected ? '' :
                 `<span class="display-chip-meta">lost ${this.formatTimeAgo(display.lastSeen)}</span>`;
+
+            // How far this display's own reading position sits from the server's, in
+            // words. Shown live so a display that is not where it should be says so,
+            // instead of leaving it to the operator to spot two screens on different
+            // lines. Anything under a word is normal transport jitter.
+            let drift = '';
+            if (isConnected && typeof display.driftWords === 'number') {
+                const off = Math.abs(display.driftWords);
+                if (off >= 1) {
+                    const sign = display.driftWords > 0 ? '+' : '-';
+                    drift = `<span class="display-chip-drift ${off >= 5 ? 'bad' : ''}">${sign}${off.toFixed(1)} words</span>`;
+                }
+            }
+
+            // A display still running code older than what this server serves. It
+            // reloads itself when it notices, so this is normally visible only briefly -
+            // but while it shows, that display's scrolling genuinely cannot be trusted.
+            const stale = display.stale
+                ? '<span class="display-chip-stale" title="This display is running outdated code and is reloading">old code</span>'
+                : '';
+
             return `
                 <div class="display-chip ${isConnected ? 'connected' : 'disconnected'}">
                     <span class="status-indicator ${isConnected ? 'connected' : 'disconnected'}">●</span>
                     <span class="display-chip-label">${this.escapeHtml(display.label)}</span>
+                    ${stale}
+                    ${drift}
                     ${meta}
                 </div>
             `;
@@ -529,6 +554,28 @@ class TeleprompterController {
         this.fontSize = parseInt(value);
         this.fontSizeDisplay.textContent = this.fontSize + 'px';
         this.sendMessage({ type: 'setFontSize', value: this.fontSize });
+        this.refreshDisplays();
+    }
+
+    // Tells every display to re-measure its own layout. Debounced because the font-size
+    // slider fires on every pixel of drag, and a display only needs the final size.
+    // Each display already re-measures on its own when the font size or its window
+    // changes; this is the controller-side guarantee that they all end up re-measured
+    // even when a device misses or coalesces its own layout events (iOS Safari does).
+    refreshDisplays() {
+        clearTimeout(this.refreshDisplaysTimeout);
+        this.refreshDisplaysTimeout = setTimeout(() => {
+            this.sendMessage({ type: 'refreshDisplays', mode: 'soft' });
+        }, 250);
+    }
+
+    // Full page reload on every display - the escape hatch when a display is visibly
+    // stuck rather than just mis-measured. Displays come back on the correct word
+    // (the server's authoritative position is restored on reconnect), but the screen
+    // does go blank for a moment, so this is deliberately a manual button.
+    reloadDisplays() {
+        clearTimeout(this.refreshDisplaysTimeout);
+        this.sendMessage({ type: 'refreshDisplays', mode: 'hard' });
     }
     
     updateMirrorMode(enabled) {

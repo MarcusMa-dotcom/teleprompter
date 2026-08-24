@@ -4,6 +4,21 @@
 [![Slack](http://slack.streamingtech.se/badge.svg)](http://slack.streamingtech.se)
 [![Badge OSC](https://img.shields.io/badge/Evaluate-24243B?style=for-the-badge&logo=data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMjQiIGhlaWdodD0iMjQiIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj4KPGNpcmNsZSBjeD0iMTIiIGN5PSIxMiIgcj0iMTIiIGZpbGw9InVybCgjcGFpbnQwX2xpbmVhcl8yODIxXzMxNjcyKSIvPgo8Y2lyY2xlIGN4PSIxMiIgY3k9IjEyIiByPSI3IiBzdHJva2U9ImJsYWNrIiBzdHJva2Utd2lkdGg9IjIiLz4KPGRlZnM%2BCjxsaW5lYXJHcmFkaWVudCBpZD0icGFpbnQwX2xpbmVhcl8yODIxXzMxNjcyIiB4MT0iMTIiIHkxPSIwIiB4Mj0iMTIiIHkyPSIyNCIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPgo8c3RvcCBzdG9wLWNvbG9yPSIjQzE4M0ZGIi8%2BCjxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iIzREQzlGRiIvPgo8L2xpbmVhckdyYWRpZW50Pgo8L2RlZnM%2BCjwvc3ZnPgo%3D)](https://app.osaas.io/browse/eyevinn-teleprompter)
 
+> **This is a modified fork** of [Eyevinn/teleprompter](https://github.com/Eyevinn/teleprompter),
+> distributed under the same Apache 2.0 licence as the original. Changes made in this fork:
+>
+> - Displays of different sizes now lay the manuscript out in one shared reference
+>   geometry and scale the finished column to fit, so every screen breaks lines in
+>   exactly the same places instead of only agreeing on the current word.
+> - Reading position is resolved against each display's real rendered lines rather than
+>   estimated as a fraction of the total text height.
+> - Display code is served uncached and carries a build fingerprint; a display running
+>   outdated code reloads itself and is flagged in the controller.
+> - The controller shows each display's live drift from the server's authoritative position.
+> - Speed range widened to -600..600 words per minute.
+> - Displays re-measure themselves on resize, rotation and font-size changes, and can be
+>   reloaded from the controller.
+
 A professional open-source web-based teleprompter application with controller-display separation for presentations, video recording, and public speaking.
 
 **✨ Available in Eyevinn Open Source Cloud** - Try Open Teleprompter instantly without installation at [app.osaas.io](https://app.osaas.io/browse/eyevinn-teleprompter)
@@ -27,7 +42,7 @@ The clean, distraction-free display optimized for teleprompter use:
 - **Controller-Display Architecture**: Separate interfaces connected via WebSocket
 - **Manuscript Upload**: Support for text files (.txt) and Word documents (.docx)
 - **Manuscript Formatting**: Professional teleprompter formatting options
-- **Configurable Speed**: Adjustable reading speed from 60-300 words per minute
+- **Configurable Speed**: Adjustable reading speed from -600 to 600 words per minute (0 = stop, negative = rewind)
 - **Segment Timing**: Set custom segment lengths with countdown timer
 - **Scheduled Start**: Set future start times with countdown display
 - **Duration Calculations**: Real-time calculation of expected reading time vs. segment length

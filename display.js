@@ -1,3 +1,9 @@
+// Replaced by the server with a fingerprint of the display code it is serving (see
+// getBuildId in server.js). Stays the literal placeholder only when this file is opened
+// straight off disk rather than through the server, in which case the check below is
+// skipped instead of firing on every load.
+const BUILD_ID = '__BUILD_ID__';
+
 class TeleprompterDisplay {
     constructor() {
         this.ws = null;
@@ -12,6 +18,15 @@ class TeleprompterDisplay {
         // including through a window resize (recomputed fresh every frame).
         this.currentWordProgress = 0;
         this.wordElements = [];
+        // Measured layout of THIS device: where each rendered line actually sits
+        // inside #prompter-text, and which words fall on it. Rebuilt whenever the
+        // text, the font size or the viewport changes (see buildLineIndex()).
+        this.lines = [];
+        this.wordLine = [];
+        this.contentHeight = 0;
+        // Factor the reference-width column is scaled by to fill this particular screen.
+        this.scale = 1;
+        this.resizeTimeout = null;
         this.segmentDuration = 10 * 60 * 1000;
         this.speed = 150;
         // Anchor for drift-free scrolling and the elapsed-time readout: both are always
@@ -28,6 +43,7 @@ class TeleprompterDisplay {
         this.fontSize = 48;
         this.animationId = null;
         this.timerInterval = null;
+        this.progressReportInterval = null;
         this.scheduledStartTime = null;
         this.scheduledCountdownInterval = null;
         this.reconnectAttempts = 0;
@@ -41,6 +57,7 @@ class TeleprompterDisplay {
         this.label = this.detectDeviceLabel();
 
         this.initializeElements();
+        this.verifyBuild();
         this.connectWebSocket();
         this.bindKeyboardShortcuts();
         
@@ -98,6 +115,8 @@ class TeleprompterDisplay {
         this.scheduledCountdown = document.getElementById('scheduled-countdown');
         this.countdownTime = document.getElementById('countdown-time');
         this.countdownTarget = document.getElementById('countdown-target');
+        // The visible window the reference-width column is scaled to fill.
+        this.textArea = document.querySelector('.text-area');
     }
     
     connectWebSocket() {
@@ -119,8 +138,11 @@ class TeleprompterDisplay {
                     type: 'register',
                     role: 'display',
                     clientId: this.clientId,
-                    label: this.label
+                    label: this.label,
+                    buildId: BUILD_ID
                 }));
+
+                this.startProgressReporting();
             };
             
             this.ws.onmessage = (event) => {
@@ -150,6 +172,45 @@ class TeleprompterDisplay {
         }
     }
     
+    // Self-heal against a stale cached copy of this page's own code. The server serves
+    // display.* with no-store, but a copy cached before that header existed (or by a
+    // proxy on the way) can outlive it - and a display running last week's scrolling
+    // code next to one running today's is exactly the kind of divergence that looks
+    // like a physics problem and isn't. Reloads at most once per build id, so a copy
+    // that genuinely cannot be refreshed reports itself instead of reloading forever.
+    async verifyBuild() {
+        if (BUILD_ID === '__BUILD' + '_ID__') return; // opened directly from disk
+        try {
+            const response = await fetch('/api/config', { cache: 'no-store' });
+            const config = await response.json();
+            if (!config.buildId || config.buildId === BUILD_ID) return;
+
+            if (sessionStorage.getItem('tp-build-reload') === config.buildId) {
+                console.warn(`Display is running build ${BUILD_ID}, server serves ${config.buildId}, and a reload did not fix it.`);
+                return;
+            }
+            sessionStorage.setItem('tp-build-reload', config.buildId);
+            console.warn(`Stale display code (${BUILD_ID} vs ${config.buildId}) - reloading.`);
+            window.location.replace(`${window.location.pathname}?v=${config.buildId}`);
+        } catch (error) {
+            console.error('Build check failed:', error);
+        }
+    }
+
+    // Reports this display's own reading position back to the server, which turns the
+    // difference to its authoritative position into the drift readout in the controller.
+    // Purely diagnostic - nothing about the scrolling depends on it.
+    startProgressReporting() {
+        clearInterval(this.progressReportInterval);
+        this.progressReportInterval = setInterval(() => {
+            if (!this.isPlaying || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+            this.ws.send(JSON.stringify({
+                type: 'progressReport',
+                wordProgress: this.currentWordProgress
+            }));
+        }, 2000);
+    }
+
     scheduleReconnect() {
         if (this.reconnectAttempts < this.maxReconnectAttempts) {
             this.reconnectAttempts++;
@@ -192,9 +253,21 @@ class TeleprompterDisplay {
                 
             case 'setFontSize':
                 this.fontSize = data.value;
-                this.prompterText.style.fontSize = this.fontSize + 'px';
+                this.applyTextLayout();
                 break;
                 
+            // 'hard' fully reloads the page; a reconnecting display restores the
+            // server's authoritative wordProgress in syncState(), so it comes back on the
+            // exact same word - at the cost of a moment of blank screen. 'soft' just
+            // re-measures this device's layout, which is instant and invisible on air.
+            case 'refreshDisplays':
+                if (data.mode === 'hard') {
+                    window.location.reload();
+                } else {
+                    this.applyTextLayout();
+                }
+                break;
+
             case 'setSegmentLength':
                 this.segmentDuration = (data.totalSeconds || data.value || 600) * 1000; // Convert to milliseconds
                 this.updateCountdownDisplay();
@@ -257,7 +330,7 @@ class TeleprompterDisplay {
         this.fontSize = state.fontSize;
         this.segmentDuration = (state.segmentLength || 600) * 1000; // Convert seconds to milliseconds
         
-        this.prompterText.style.fontSize = this.fontSize + 'px';
+        this.applyTextLayout();
         this.setMirrorMode(state.mirrorMode);
         this.setHideTimer(state.hideTimer);
         this.setOnAir(state.onAir);
@@ -302,6 +375,7 @@ class TeleprompterDisplay {
             this.prompterText.innerHTML = text;
         }
         this.wrapWordsForMeasurement();
+        this.applyTextLayout();
     }
 
     // Wraps every word in its own <span>, so wordProgressToPixelOffset() can measure
@@ -316,6 +390,74 @@ class TeleprompterDisplay {
             p.innerHTML = words.map(w => `<span class="word">${this.escapeHtml(w)}</span>`).join(' ');
         });
         this.wordElements = Array.from(this.prompterText.querySelectorAll('.word'));
+        this.buildLineIndex();
+    }
+
+    // Measures this device's own rendered layout: groups the word spans into the lines
+    // they actually wrap into here, and records each line's vertical position. This is
+    // what makes sync screen-size-independent - a word-progress value is looked up in
+    // each device's real layout, so an iPad wrapping the same sentence into more lines
+    // than a MacBook still puts the SAME WORD on the reading line at the same moment.
+    buildLineIndex() {
+        this.lines = [];
+        this.wordLine = new Array(this.wordElements.length);
+        this.contentHeight = this.prompterText.offsetHeight;
+        if (this.wordElements.length === 0) return;
+
+        // offsetTop, not getBoundingClientRect: these have to be layout coordinates in
+        // the text's own unscaled reference geometry. Client rects are post-transform, so
+        // they would come back multiplied by the display's scale factor, while the offset
+        // handed to translateY is applied before that scale.
+        const baseTop = this.prompterText.offsetTop;
+        const tops = this.wordElements.map(el => el.offsetTop - baseTop);
+
+        let current = null;
+        tops.forEach((top, i) => {
+            // Words on the same rendered line share a top; > 1px means a new line
+            // (or a new paragraph, whose gap is absorbed into the previous line's span).
+            if (current === null || top > current.top + 1) {
+                current = { top, firstWord: i, wordCount: 0 };
+                this.lines.push(current);
+            }
+            current.wordCount++;
+            this.wordLine[i] = this.lines.length - 1;
+        });
+    }
+
+    // Sizes the text so that every display wraps the manuscript into the SAME lines, then
+    // re-measures and re-renders.
+    //
+    // Matching each display's word-progress is not by itself enough to make two screens
+    // look alike: if a narrow display breaks a sentence into more, shorter lines than a
+    // wide one, both correctly show the current word at the reading mark, but everything
+    // around it sits differently - which reads to an operator as the displays having
+    // drifted apart, even though their positions agree to the word.
+    //
+    // The fix is to make the line breaks themselves identical: the paragraph measure is
+    // fixed in ems (--measure in display.css), so at equal font sizes every display
+    // produces an identical column. A device too narrow for that measure scales its font
+    // down to fit instead of re-wrapping - a smaller page that reads exactly the same,
+    // rather than a same-sized page that breaks in different places. The controller's
+    // font size therefore acts as the requested maximum.
+    applyTextLayout() {
+        const style = getComputedStyle(this.prompterText);
+        const referenceWidth = parseFloat(style.getPropertyValue('--reference-width')) || 820;
+
+        // The manuscript is always laid out at the reference width and the controller's
+        // font size, whatever this screen happens to be - so the line breaks are decided
+        // once, identically for every display. Only the finished column is then scaled to
+        // fit the actual screen, and scaling cannot move a word onto a different line.
+        this.prompterText.style.fontSize = this.fontSize + 'px';
+
+        const available = this.textArea.clientWidth;
+        this.scale = available > 0 ? available / referenceWidth : 1;
+
+        if (this.wordElements.length === 0) {
+            this.renderCurrentPosition();
+            return;
+        }
+        this.buildLineIndex();
+        this.renderCurrentPosition();
     }
 
     escapeHtml(text) {
@@ -448,7 +590,7 @@ class TeleprompterDisplay {
         this.stopTimer();
 
         // Reset text position to starting position (below screen)
-        this.prompterText.style.transform = 'translateY(0%)';
+        this.renderCurrentPosition();
         this.updateDisplay();
     }
 
@@ -493,14 +635,32 @@ class TeleprompterDisplay {
     // them to render identically.
     wordProgressToPixelOffset(wordProgress) {
         const totalWords = this.wordElements.length;
-        if (totalWords === 0) return 0;
-        const fraction = Math.max(0, Math.min(wordProgress, totalWords)) / totalWords;
-        return fraction * this.prompterText.offsetHeight;
+        if (totalWords === 0 || this.lines.length === 0) return 0;
+
+        const clamped = Math.max(0, Math.min(wordProgress, totalWords));
+        if (clamped >= totalWords) return this.contentHeight;
+
+        // Interpolate *within the line* the current word sits on, rather than across the
+        // whole text: that keeps the motion continuous while making the position exact at
+        // every line boundary. A flat "fraction of total height" estimate instead assumes
+        // words are spread evenly down the page, which is only true if every display wraps
+        // the text identically - it was the reason a narrower screen ran ahead of or behind
+        // a wider one, by a gap that grew and shrank through the script.
+        const line = this.lines[this.wordLine[Math.floor(clamped)]];
+        const nextLine = this.lines[this.wordLine[Math.floor(clamped)] + 1];
+        const lineEnd = nextLine ? nextLine.top : this.contentHeight;
+        const t = Math.max(0, Math.min(1, (clamped - line.firstWord) / line.wordCount));
+        return line.top + (lineEnd - line.top) * t;
     }
 
+    // scale() first, then the centring shift and the scroll offset: written in this
+    // order the two translates are expressed in the text's own reference pixels and get
+    // scaled along with it, so the column stays centred and the word the offset points at
+    // lands exactly on the reading mark at any scale.
     renderCurrentPosition() {
         const pixelOffset = this.wordProgressToPixelOffset(this.currentWordProgress);
-        this.prompterText.style.transform = `translateY(-${pixelOffset}px)`;
+        this.prompterText.style.transform =
+            `scale(${this.scale}) translateX(-50%) translateY(-${pixelOffset}px)`;
     }
 
     startScrolling() {
@@ -604,6 +764,20 @@ class TeleprompterDisplay {
             }
         });
         
+        // A resize or an iPad rotation re-wraps the text, so the measured layout has to
+        // be taken again - debounced, because iOS fires these in bursts while rotating.
+        const scheduleRemeasure = () => {
+            clearTimeout(this.resizeTimeout);
+            this.resizeTimeout = setTimeout(() => this.applyTextLayout(), 150);
+        };
+        window.addEventListener('resize', scheduleRemeasure);
+        window.addEventListener('orientationchange', scheduleRemeasure);
+        // iOS Safari collapses/expands its toolbars without always firing a window
+        // resize, which changes the usable height underneath the text.
+        if (window.visualViewport) {
+            window.visualViewport.addEventListener('resize', scheduleRemeasure);
+        }
+
         // Handle fullscreen change
         document.addEventListener('fullscreenchange', () => {
             if (document.fullscreenElement) {

@@ -5,16 +5,47 @@ const fs = require('fs');
 const crypto = require('crypto');
 
 const PORT = process.env.PORT || 8080;
+// Code, never content: these are re-fetched on every load instead of being cached.
+const NO_CACHE_EXTENSIONS = new Set(['.html', '.js', '.css']);
 // LAN-reachable hostname/IP for this machine, used by the controller to build a
 // display.html link/QR code that works from other devices (window.location.hostname
 // is "localhost" when the controller itself is opened locally, which other devices can't reach).
 const PUBLIC_HOST = process.env.PUBLIC_HOST || null;
 
+// Fingerprint of the files a display actually runs. Sent to displays so they can tell
+// whether the code they have in memory is still the code this server is serving: a
+// browser (iOS Safari in particular) will happily keep running a cached display.js for
+// days, which silently turns "the fix didn't work" into an unfindable bug - the two
+// displays then run genuinely different scrolling code. Derived from the file contents,
+// so it changes exactly when the code does, with no version number to maintain by hand.
+const DISPLAY_ASSETS = ['display.html', 'display.js', 'display.css'];
+let buildIdCache = { key: null, id: null };
+
+function getBuildId() {
+    const key = DISPLAY_ASSETS.map(f => {
+        try {
+            const st = fs.statSync(path.join(__dirname, f));
+            return `${st.mtimeMs}:${st.size}`;
+        } catch (e) {
+            return 'missing';
+        }
+    }).join('|');
+
+    if (buildIdCache.key !== key) {
+        const hash = crypto.createHash('sha1');
+        DISPLAY_ASSETS.forEach(f => {
+            try { hash.update(fs.readFileSync(path.join(__dirname, f))); } catch (e) { /* ignore */ }
+        });
+        buildIdCache = { key, id: hash.digest('hex').slice(0, 12) };
+    }
+    return buildIdCache.id;
+}
+
 // Create HTTP server for serving static files
 const server = http.createServer((req, res) => {
     if (req.url === '/api/config') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ publicHost: PUBLIC_HOST }));
+        res.end(JSON.stringify({ publicHost: PUBLIC_HOST, buildId: getBuildId() }));
         return;
     }
 
@@ -57,6 +88,22 @@ const server = http.createServer((req, res) => {
                 res.writeHead(500);
                 res.end('Server error: ' + error.code);
             }
+        } else if (NO_CACHE_EXTENSIONS.has(extname)) {
+            // Never let a display cache its own code. Without this the browser decides
+            // for itself how long to keep display.js, so a controller running new code
+            // can end up driving a display running old code - the two then scroll by
+            // different rules and slowly diverge, with nothing on either screen to
+            // suggest that they aren't running the same program.
+            // __BUILD_ID__ is substituted here so the served copy carries the identity
+            // of the code it actually is (see getBuildId).
+            const body = content.toString('utf-8').split('__BUILD_ID__').join(getBuildId());
+            res.writeHead(200, {
+                'Content-Type': contentType,
+                'Cache-Control': 'no-store, no-cache, must-revalidate',
+                'Pragma': 'no-cache',
+                'Expires': '0'
+            });
+            res.end(body, 'utf-8');
         } else {
             res.writeHead(200, { 'Content-Type': contentType });
             res.end(content, 'utf-8');
@@ -152,6 +199,10 @@ function rebaseWordProgress() {
 // previous pong catches it within about two intervals instead.
 const HEARTBEAT_INTERVAL_MS = 500;
 
+// Upper bound on how often drift updates are pushed to the controllers.
+const DRIFT_BROADCAST_INTERVAL_MS = 1000;
+let lastDriftBroadcast = 0;
+
 wss.on('connection', (ws, req) => {
     console.log('New WebSocket connection');
 
@@ -197,6 +248,36 @@ wss.on('connection', (ws, req) => {
                     });
                     break;
                     
+                // Layout-only nudge: tells every display to re-measure its own rendered
+                // layout (mode 'soft'), or to fully reload the page (mode 'hard'). Carries
+                // no state of its own, so it never has to touch the session on the server.
+                // A display reporting where it *thinks* it is. Compared against this
+                // server's authoritative position, the difference is the drift that used
+                // to be invisible until someone noticed the screens no longer matched.
+                // Rate-limited on the way out so a roomful of displays reporting every
+                // couple of seconds can't flood the controllers.
+                case 'progressReport': {
+                    const entry = ws.displayClientId && displayRegistry.get(ws.displayClientId);
+                    if (!entry) break;
+                    entry.driftWords = currentState.isPlaying
+                        ? Number((data.wordProgress - getCurrentWordProgress()).toFixed(1))
+                        : null;
+                    entry.driftAt = Date.now();
+                    const now = Date.now();
+                    if (now - lastDriftBroadcast >= DRIFT_BROADCAST_INTERVAL_MS) {
+                        lastDriftBroadcast = now;
+                        broadcastDisplayList();
+                    }
+                    break;
+                }
+
+                case 'refreshDisplays':
+                    broadcastToDisplays({
+                        type: 'refreshDisplays',
+                        mode: data.mode === 'hard' ? 'hard' : 'soft'
+                    });
+                    break;
+
                 case 'setMirrorMode':
                     currentState.mirrorMode = data.enabled;
                     broadcastToDisplays({ type: 'setMirrorMode', enabled: data.enabled });
@@ -350,12 +431,7 @@ function handleRegistration(ws, data) {
         }));
 
         // Send the current display roster immediately, not just on the next connect/disconnect
-        ws.send(JSON.stringify({
-            type: 'displayList',
-            displays: [...displayRegistry.values()].map(({ clientId, label, status, lastSeen }) => ({
-                clientId, label, status, lastSeen
-            }))
-        }));
+        ws.send(JSON.stringify({ type: 'displayList', displays: displayListPayload() }));
 
     } else if (data.role === 'display') {
         clients.displays.add(ws);
@@ -373,6 +449,14 @@ function handleRegistration(ws, data) {
             label,
             status: 'connected',
             lastSeen: Date.now(),
+            // The build the display is actually running, and how far its own reading
+            // position sits from this server's authoritative one (see progressReport).
+            // Both are reported by the display itself and shown in the controller, so a
+            // display running stale code or drifting out of sync is visible at a glance
+            // rather than something an operator has to notice by eye.
+            buildId: data.buildId || null,
+            driftWords: null,
+            driftAt: null,
             ws,
             removeTimer: null
         });
@@ -399,11 +483,25 @@ function handleRegistration(ws, data) {
     broadcastConnectionCount();
 }
 
-function broadcastDisplayList() {
-    const displays = [...displayRegistry.values()].map(({ clientId, label, status, lastSeen }) => ({
-        clientId, label, status, lastSeen
+// Shared projection of the roster: what a controller is allowed to see about each
+// display (everything except the socket and the internal removal timer).
+function displayListPayload() {
+    const currentBuild = getBuildId();
+    return [...displayRegistry.values()].map(({ clientId, label, status, lastSeen, buildId, driftWords }) => ({
+        clientId,
+        label,
+        status,
+        lastSeen,
+        buildId,
+        // A display whose code predates what this server now serves. It will reload
+        // itself, but until it has, its scrolling can't be trusted to match the others'.
+        stale: Boolean(buildId) && buildId !== currentBuild,
+        driftWords
     }));
-    broadcastToControllers({ type: 'displayList', displays });
+}
+
+function broadcastDisplayList() {
+    broadcastToControllers({ type: 'displayList', displays: displayListPayload() });
 }
 
 function broadcastToDisplays(message) {

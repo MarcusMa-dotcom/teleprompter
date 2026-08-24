@@ -57,16 +57,27 @@ body {
 }
 
 #prompter-text {
+    /* The reference geometry every display lays the manuscript out in. The text is
+       always laid out in a box of exactly this width, with the font size the controller
+       sends, on every device - and the finished column is then scaled by display.js to
+       whatever the actual screen is. Because the layout itself always happens at
+       identical CSS pixel dimensions, the line breaks cannot differ between displays;
+       scaling is applied afterwards and a transform cannot re-wrap text. Matching an
+       em-based measure instead still left the wrapping at the mercy of each device's
+       font metrics and rounding, which is what kept the displays from agreeing.
+       This is the iPad's portrait width - set it to 1180px for a landscape iPad. */
+    --reference-width: 820px;
+    width: var(--reference-width);
+    left: 50%;
+    /* Scale from the top-left, so the reading mark stays put and the column can be
+       centred by display.js with a translate that scales along with it. */
+    transform-origin: 0 0;
     padding: 40px;
     font-size: 48px;
     line-height: 1.6;
     font-weight: 300;
     text-align: center;
     position: absolute;
-    /* Full width again: sync no longer depends on every display wrapping text
-       identically (see wordProgressToPixelOffset in display.js) - each display measures
-       its own rendered layout, so there's no need to force a shared fixed width anymore. */
-    width: 100%;
     /* No CSS transition here: the JS animation loop already recomputes the exact
        position every frame, so a transition would only add extra smoothing lag on top
        of an already-precise value - and that lag varies with each device's actual
@@ -234,11 +245,9 @@ body {
 }
 
 @media (max-width: 768px) {
-    #prompter-text {
-        font-size: 32px;
-        padding: 20px;
-    }
-    
+    /* Deliberately nothing for #prompter-text here: its size is part of the reference
+       geometry shared by every display, and a narrow screen must scale that column
+       down rather than lay the text out differently. */
     .timer-display {
         padding: 10px 15px;
     }
